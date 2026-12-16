@@ -1,28 +1,74 @@
-import { AutoTokenizer } from "@huggingface/transformers"
 import type {
   DecisionDecideOptions,
-  DecisionModelAdapter,
   DecisionModelLoadOptions,
+  DecisionQuestionMap,
   DecisionRequest,
   DecisionResult,
+  LocalModelLimiterStats,
+  LocalModelPoolStats,
+  LocalModelServerLimits,
 } from "./types"
-import { createDecisionOnnxAdapter, type DecisionEncodedInput } from "./decision/decision-onnx"
-import { createDecisionSharedPrefixAdapter } from "./decision/decision-shared-prefix"
+import { createDecisionAdapter, type DecisionAdapterFactory } from "./decision/decision-adapter"
 import {
   decisionSessionKey,
   getDecisionSession,
   releaseDecisionSession,
   resetDecisionSessions,
 } from "./decision/decision-session"
+import { ConcurrencyLimiter, ServerModelPool } from "./server-limiter"
 import { resolveDecisionModelDefinition, type ResolvedLocalModelConfig } from "./utils"
 
-const DEFAULT_TOKENIZER = "Xenova/all-MiniLM-L6-v2"
+export type { DecisionAdapterFactory }
 
-export { resetDecisionSessions as resetDecisionModelCache }
+interface DecisionPoolStore {
+  decisionPool: ServerModelPool<unknown>
+  decisionLimiters: Map<string, ConcurrencyLimiter>
+}
 
-export type DecisionAdapterFactory = (
-  options: DecisionModelLoadOptions,
-) => Promise<DecisionModelAdapter> | DecisionModelAdapter
+const decisionPoolSymbol = Symbol.for("elysia-local-model:decision-pool")
+
+function getDecisionPoolStore(): DecisionPoolStore {
+  const host = globalThis as Record<PropertyKey, unknown>
+  if (!host[decisionPoolSymbol]) {
+    host[decisionPoolSymbol] = {
+      decisionPool: new ServerModelPool<unknown>(),
+      decisionLimiters: new Map<string, ConcurrencyLimiter>(),
+    }
+  }
+  return host[decisionPoolSymbol] as DecisionPoolStore
+}
+
+const { decisionPool, decisionLimiters } = getDecisionPoolStore()
+
+function getDecisionLimiter(key: string, limits?: LocalModelServerLimits): ConcurrencyLimiter | undefined {
+  if (!limits?.maxConcurrency && !limits?.queueTimeoutMs) {
+    return decisionLimiters.get(key)
+  }
+  let limiter = decisionLimiters.get(key)
+  if (!limiter) {
+    limiter = new ConcurrencyLimiter(limits.maxConcurrency, limits.queueTimeoutMs)
+    decisionLimiters.set(key, limiter)
+  }
+  return limiter
+}
+
+export function getDecisionPoolStats(): LocalModelPoolStats {
+  return decisionPool.stats()
+}
+
+export function getDecisionLimiterStats(): Record<string, LocalModelLimiterStats> {
+  const out: Record<string, LocalModelLimiterStats> = {}
+  for (const [key, limiter] of decisionLimiters) {
+    out[key] = limiter.stats()
+  }
+  return out
+}
+
+export async function resetDecisionModelCache(): Promise<void> {
+  decisionLimiters.clear()
+  await decisionPool.reset()
+  await resetDecisionSessions()
+}
 
 export interface DecisionModelOverrides {
   source?: string
@@ -32,7 +78,10 @@ export interface DecisionModelOverrides {
 
 export interface ServerDecisionModel {
   readonly definition: DecisionModelLoadOptions
-  decide(request: DecisionRequest, options?: DecisionDecideOptions): Promise<DecisionResult>
+  decide<const TQuestions extends DecisionQuestionMap>(
+    request: DecisionRequest<TQuestions>,
+    options?: DecisionDecideOptions,
+  ): Promise<DecisionResult<TQuestions>>
   dispose(): Promise<void>
 }
 
@@ -46,59 +95,68 @@ export async function getDecisionModel(
   config: ResolvedLocalModelConfig,
   overrides: DecisionModelOverrides = {},
 ): Promise<ServerDecisionModel> {
-  const definition = resolveDecisionModelDefinition(
+  const baseDefinition = resolveDecisionModelDefinition(
     name,
     config,
     overrides.source ? { source: overrides.source } : {},
   )
+  const definition: DecisionModelLoadOptions = baseDefinition.cache && !baseDefinition.cacheDir
+    ? { ...baseDefinition, cacheDir: config.cacheDir }
+    : baseDefinition
 
   const key = decisionSessionKey(name, definition, overrides.adapter)
-  const session = getDecisionSession(key, () => createAdapter(definition, overrides.adapter))
-  const adapter = await session
+  const limits = config.serverLimits
+  const session = getDecisionSession(key, () =>
+    createDecisionAdapter(definition, overrides.adapter, { allowCustomSpecifier: true }).then((loaded) => {
+      if (limits?.maxLoadedModels || limits?.idleTimeoutMs) {
+        decisionPool.register(
+          key,
+          loaded,
+          async () => {
+            releaseDecisionSession(key, session)
+            await loaded.dispose?.()
+          },
+          limits,
+        )
+      }
+      return loaded
+    }),
+  )
+  if (limits?.maxLoadedModels || limits?.idleTimeoutMs) {
+    decisionPool.touch(key, limits)
+  }
 
+  const adapter = await session
+  const limiter = getDecisionLimiter(key, limits)
   let disposed = false
+
   return {
     definition,
-    decide: (request, decideOptions) => adapter.decide(request, decideOptions),
+    decide: async <const TQuestions extends DecisionQuestionMap>(
+      request: DecisionRequest<TQuestions>,
+      decideOptions?: DecisionDecideOptions,
+    ) => {
+      decisionPool.beginRun(key)
+      try {
+        if (limiter) {
+          return await limiter.run(
+            () => adapter.decide(request, decideOptions),
+            name,
+            decideOptions?.signal,
+          )
+        }
+        return await adapter.decide(request, decideOptions)
+      } finally {
+        decisionPool.endRun(key, limits)
+      }
+    },
     dispose: async () => {
       if (disposed) return
       disposed = true
-      // Last holder disposes; a superseded session stays alive for its holders.
       if (releaseDecisionSession(key, session)) {
+        decisionPool.remove(key)
         await adapter.dispose?.()
       }
     },
   }
-}
-
-async function createAdapter(
-  definition: DecisionModelLoadOptions,
-  override?: DecisionAdapterFactory,
-): Promise<DecisionModelAdapter> {
-  if (override) return override(definition)
-  // "shared-prefix" selects the bundled manifest-directory adapter (manifest +
-  // tokenizer + model.onnx, local dir / URL / HF id); anything else is a plain
-  // single-file ONNX decision model.
-  if (definition.adapter?.toLowerCase() === "shared-prefix") {
-    return createDecisionSharedPrefixAdapter(definition)
-  }
-  return createOnnxAdapter(definition)
-}
-
-async function createOnnxAdapter(options: DecisionModelLoadOptions): Promise<DecisionModelAdapter> {
-  // Loaded once per adapter instance: a tokenizer is a multi-megabyte
-  // vocabulary table. MiniLM is only the fallback, since a decision model
-  // brings its own vocabulary.
-  const tokenizer = await AutoTokenizer.from_pretrained(options.tokenizer ?? DEFAULT_TOKENIZER)
-  return createDecisionOnnxAdapter({
-    ...options,
-    encode: async (text: string): Promise<DecisionEncodedInput> =>
-      // Transformers.js takes the model's own context length by default,
-      // which is exactly the silent truncation the adapter must report.
-      tokenizer(text, {
-        padding: true,
-        truncation: true,
-        ...(options.maxTokens === undefined ? {} : { max_length: options.maxTokens }),
-      }) as unknown as DecisionEncodedInput,
-  })
 }

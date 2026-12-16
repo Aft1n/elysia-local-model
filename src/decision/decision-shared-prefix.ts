@@ -5,73 +5,60 @@
  * `model.onnx` — as a decision model. That wire format shares one prompt prefix
  * across a set of short candidate documents and scores them with one forward
  * pass returning `logits` of shape `[documents, tasks]`.
- *
- * Every dependency below is loaded at runtime, so `onnxruntime-node`/
- * `onnxruntime-web` and `@huggingface/tokenizers` stay optional peers and this
- * module stays out of the browser bundle until a model is actually loaded.
  */
 
+import { readFile } from "node:fs/promises"
+import { resolve, sep } from "node:path"
 import type {
   DecisionAnswer,
   DecisionAnswers,
+  DecisionAnswersFor,
   DecisionDecideOptions,
   DecisionModelAdapter,
   DecisionModelLoadOptions,
   DecisionNoulQuestion,
   DecisionQuestion,
+  DecisionQuestionMap,
   DecisionRequest,
   DecisionResult,
   DecisionUsage,
 } from "../types"
-import { entropyConfidence } from "./decision-onnx"
-import { isHfId, isHttpUrl, resolveDecisionSource } from "./decision-source"
-import { assertDecisionState, assertDecisionQuestions } from "./decision-validate"
+import {
+  ensureCachedRemoteFile,
+  fetchCachedRemoteBytes,
+  fetchCachedRemoteText,
+  resolveIntegrityPin,
+  verifyFileSha256Integrity,
+  verifySha256Integrity,
+} from "./decision-cache"
+import { argmax, entropyConfidence, softmax } from "./decision-math"
+import {
+  DEFAULT_TEXT_FETCH_TIMEOUT_MS,
+  DEFAULT_WEIGHTS_FETCH_TIMEOUT_MS,
+  loadOnnxRuntime,
+  type OrtLike,
+  type OrtSession,
+  releaseOrtSession,
+  throwIfAborted,
+} from "./decision-ort"
+import { assertSafeRelativePath, isHfId, isHttpUrl, resolveDecisionSource } from "./decision-source"
+import { assertDecisionQuestions, assertDecisionState } from "./decision-validate"
 
-/**
- * Graph surface of a shared-prefix export, kept structural so neither ONNX
- * Runtime package is imported for its types.
- */
-interface OrtTensor {
-  data: ArrayLike<number> | number[]
-  /** `onnxruntime-node` exposes `dims`; some builds spell it `shape`. */
-  dims?: readonly number[]
-  shape?: readonly number[]
-}
-
-interface OrtSession {
-  run(feeds: Record<string, unknown>): Promise<Record<string, OrtTensor>>
-}
-
-interface OrtLike {
-  InferenceSession: {
-    create(buffer: ArrayBufferLike | Uint8Array, options?: Record<string, unknown>): Promise<OrtSession>
-  }
-  // ORT accepts bigint-backed typed arrays for `int64` feeds, so the element
-  // type here is `never`-compatible with them rather than `number`.
-  Tensor: new (type: string, data: ArrayLike<number | bigint> | number[], dims?: number[]) => unknown
-}
-
-/** The subset of the manifest-directory `manifest.json` this adapter reads. */
 export interface SharedPrefixManifest {
-  /** Logit column name per index; the request's question id selects one. */
   tasks: string[]
   model_file?: string
   model_bytes?: number
-  /** Prefix length, excluding the `[cls]`/`[sep]` pair. */
   query_length?: number
-  /** Per-candidate document budget. */
   document_length?: number
   cls_token_id?: number
   sep_token_id?: number
   pad_token_id?: number
 }
 
-/** The `Tokenizer` shape of `@huggingface/tokenizers` that this adapter uses. */
 interface TokenizerLike {
   encode(text: string, options?: { add_special_tokens?: boolean }): { ids: number[] }
 }
 
-/** The manifest token-id fields, under the names the browser export uses. */
 interface SharedPrefixManifestWithTokenIds extends SharedPrefixManifest {
   cls_id?: number
   sep_id?: number
@@ -79,50 +66,27 @@ interface SharedPrefixManifestWithTokenIds extends SharedPrefixManifest {
 }
 
 export interface DecisionSharedPrefixAdapterOptions extends DecisionModelLoadOptions {
-  /** Injectable fetch, so hosts can add auth, proxy or caching. */
   fetch?: typeof globalThis.fetch
-  /**
-   * Token ids for a piece of text. Defaults to the model directory's own
-   * `tokenizer.json`, loaded through `@huggingface/tokenizers`.
-   */
   encode?: (text: string) => Promise<number[]>
+  /** Optional ONNX Runtime override (useful for custom builds or tests). */
+  ort?: OrtLike
 }
 
-/** Defaults matching the reference browser export. */
 const DEFAULT_QUERY_LENGTH = 512
 const DEFAULT_DOCUMENT_LENGTH = 128
-/**
- * Upper bound on the int64 cells one forward pass carries. Purely a heap
- * heuristic — ORT copies every feed per run, and the practical limit is what
- * the host survives, not anything the format specifies.
- */
+const MAX_MANIFEST_TOKENS = 65_536
 const MAX_BATCH_CELLS = 1048576
 
-// ---------------------------------------------------------------------------
-// Reading the model directory
-// ---------------------------------------------------------------------------
-
-/** Where `source` points once the Hugging Face id form is expanded. */
 interface ModelLocation {
-  /** Base URL ending in `/`, or `null` when the files are on disk. */
   baseUrl: string | null
-  /** Local directory, or `null` when the files are fetched. */
   dir: string | null
-  /** Model file name, when `source` named the file rather than its directory. */
   modelFile?: string
 }
 
-/**
- * Resolve `source` to the directory holding `manifest.json`, the model file and
- * the tokenizer files. A source naming the `.onnx` file itself is accepted too
- * — the manifest and tokenizer are read from the directory beside it, and the
- * named file wins over the manifest's `model_file`.
- */
 function resolveLocation(source: string, revision?: string, subdir = "onnx"): ModelLocation {
-  // A bare Hub id names the repo, but the runtime files live in its manifest
-  // export subdirectory (default `onnx/`, overridable per model).
+  const safeSubdir = subdir ? assertSafeRelativePath(subdir.replace(/^\/+|\/+$/g, ""), "subdir") : "onnx"
   const base = isHfId(source)
-    ? `${resolveDecisionSource(source, { revision }).replace(/\/+$/, "")}/${subdir.replace(/^\/+|\/+$/g, "")}/`
+    ? `${resolveDecisionSource(source, { revision }).replace(/\/+$/, "")}/${safeSubdir}/`
     : resolveDecisionSource(source, { revision })
   if (isHttpUrl(base)) {
     const name = base.split("/").pop()!
@@ -141,136 +105,157 @@ function resolveLocation(source: string, revision?: string, subdir = "onnx"): Mo
   }
 }
 
-/** The model file to read: the one `source` named, else the manifest's own. */
-function modelFileName(location: ModelLocation, manifest: SharedPrefixManifest) {
-  return location.modelFile ?? manifest.model_file ?? "model.onnx"
+function modelFileName(location: ModelLocation, manifest: SharedPrefixManifest): string {
+  const candidate = location.modelFile ?? manifest.model_file ?? "model.onnx"
+  return assertSafeRelativePath(candidate, "manifest model_file")
 }
 
-function requireFetch(injected: typeof globalThis.fetch | undefined, url: string) {
-  const impl = injected ?? globalThis.fetch
-  if (typeof impl !== "function") {
-    throw new Error(
-      `Shared-prefix decision model: no \`fetch\` available to download ${url}. `
-      + "Pass one via the `fetch` option when running outside a platform that provides it.",
-    )
+function resolveLocalFilePath(dir: string, name: string): string {
+  const safeName = assertSafeRelativePath(name, "asset path")
+  const baseDir = resolve(dir)
+  const target = resolve(baseDir, safeName)
+  if (target !== baseDir && !target.startsWith(`${baseDir}${sep}`)) {
+    throw new Error(`Shared-prefix decision model: path "${name}" escapes model directory "${dir}".`)
   }
-  return impl
+  return target
 }
 
-async function readText(location: ModelLocation, name: string, fetchImpl?: typeof globalThis.fetch) {
+function resolveRemoteAssetUrl(baseUrl: string, name: string): string {
+  const safeName = assertSafeRelativePath(name, "asset path")
+  const base = new URL(baseUrl)
+  const target = new URL(safeName, base)
+  if (target.origin !== base.origin || !target.pathname.startsWith(base.pathname)) {
+    throw new Error(`Shared-prefix decision model: asset "${name}" escapes base URL "${baseUrl}".`)
+  }
+  return target.href
+}
+
+async function readText(
+  location: ModelLocation,
+  name: string,
+  options: Pick<DecisionSharedPrefixAdapterOptions, "fetch" | "cache" | "cacheDir" | "integrity">,
+): Promise<string> {
   if (location.dir) {
-    // `node:fs` is a dynamic import so bundlers keep it out of browser builds,
-    // where this branch is unreachable anyway.
-    const { readFile } = await import(/* @vite-ignore */ "node:fs/promises")
-    return readFile(`${location.dir}/${name}`, "utf8")
+    const targetPath = resolveLocalFilePath(location.dir, name)
+    const raw = await readFile(targetPath)
+    const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+    const pin = resolveIntegrityPin(options.integrity, name, false)
+    if (pin) await verifySha256Integrity(bytes, pin, targetPath)
+    return new TextDecoder().decode(bytes)
   }
-  const url = `${location.baseUrl}${name}`
-  const response = await requireFetch(fetchImpl, url)(url)
-  if (!response.ok) {
-    throw new Error(`Shared-prefix decision model: could not fetch ${url} (HTTP ${response.status}).`)
-  }
-  return response.text()
+  const url = resolveRemoteAssetUrl(location.baseUrl!, name)
+  return fetchCachedRemoteText({
+    url,
+    assetName: name,
+    isPrimaryModel: false,
+    cache: options.cache,
+    cacheDir: options.cacheDir,
+    integrity: options.integrity,
+    fetchImpl: options.fetch,
+    timeoutMs: DEFAULT_TEXT_FETCH_TIMEOUT_MS,
+    context: "Shared-prefix decision model",
+  })
 }
 
-async function readBytes(location: ModelLocation, name: string, fetchImpl?: typeof globalThis.fetch) {
+async function resolveModelWeights(
+  location: ModelLocation,
+  name: string,
+  options: Pick<DecisionSharedPrefixAdapterOptions, "fetch" | "cache" | "cacheDir" | "integrity">,
+): Promise<{ path?: string; bytes?: Uint8Array }> {
   if (location.dir) {
-    const { readFile } = await import(/* @vite-ignore */ "node:fs/promises")
-    const buffer = await readFile(`${location.dir}/${name}`)
-    return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+    const targetPath = resolveLocalFilePath(location.dir, name)
+    const pin = resolveIntegrityPin(options.integrity, name, true)
+    if (pin) await verifyFileSha256Integrity(targetPath, pin, targetPath)
+    return { path: targetPath }
   }
-  const url = `${location.baseUrl}${name}`
-  const response = await requireFetch(fetchImpl, url)(url)
-  if (!response.ok) {
-    throw new Error(`Shared-prefix decision model: could not fetch ${url} (HTTP ${response.status}).`)
+
+  const url = resolveRemoteAssetUrl(location.baseUrl!, name)
+  if (options.cache) {
+    const cachedPath = await ensureCachedRemoteFile({
+      url,
+      assetName: name,
+      isPrimaryModel: true,
+      cache: true,
+      cacheDir: options.cacheDir,
+      integrity: options.integrity,
+      fetchImpl: options.fetch,
+      timeoutMs: DEFAULT_WEIGHTS_FETCH_TIMEOUT_MS,
+      context: "Shared-prefix decision model",
+    })
+    return { path: cachedPath }
   }
-  return new Uint8Array(await response.arrayBuffer())
+
+  const bytes = await fetchCachedRemoteBytes({
+    url,
+    assetName: name,
+    isPrimaryModel: true,
+    cache: false,
+    cacheDir: options.cacheDir,
+    integrity: options.integrity,
+    fetchImpl: options.fetch,
+    timeoutMs: DEFAULT_WEIGHTS_FETCH_TIMEOUT_MS,
+    context: "Shared-prefix decision model",
+  })
+  return { bytes }
 }
 
-/**
- * Load the model directory's own tokenizer. `@huggingface/tokenizers` is an
- * optional peer, imported dynamically so it is neither bundled nor a hard
- * dependency; `encode` in the options replaces it entirely.
- */
 async function createDirectoryEncoder(
   location: ModelLocation,
-  fetchImpl: typeof globalThis.fetch | undefined,
+  options: Pick<DecisionSharedPrefixAdapterOptions, "fetch" | "cache" | "cacheDir" | "integrity">,
 ): Promise<(text: string) => Promise<number[]>> {
-  const json = await readText(location, "tokenizer.json", fetchImpl).catch((cause: Error) => {
-    throw new Error(
-      `Shared-prefix decision model: could not read tokenizer.json next to the manifest (${cause.message}). `
-      + "Pass an `encode` function when the tokenizer lives elsewhere.",
-      { cause },
-    )
-  })
+  const tokenizersPkg = "@huggingface/tokenizers"
+  const [json, config, tokenizersModule] = await Promise.all([
+    readText(location, "tokenizer.json", options).catch((cause: Error) => {
+      throw new Error(
+        `Shared-prefix decision model: could not read tokenizer.json next to the manifest (${cause.message}). `
+        + "Pass an `encode` function when the tokenizer lives elsewhere.",
+        { cause },
+      )
+    }),
+    readText(location, "tokenizer_config.json", options).catch(() => "{}"),
+    import(tokenizersPkg).catch((cause: unknown) => {
+      throw new Error(
+        "Shared-prefix decision models need the optional peer dependency `@huggingface/tokenizers`. "
+        + "Install it, or pass an `encode` function returning token ids.",
+        { cause },
+      )
+    }) as Promise<{ Tokenizer?: new (json: object, config?: object) => TokenizerLike }>,
+  ])
 
-  let Tokenizer: (new (json: object, config?: object) => TokenizerLike) | undefined
-  try {
-    // Optional peer dependency: only the host app decides to ship it.
-    // @ts-ignore — resolves at runtime; may be absent from the consumer's install.
-    ({ Tokenizer } = await import(/* @vite-ignore */ "@huggingface/tokenizers") as {
-      Tokenizer?: new (json: object, config?: object) => TokenizerLike
-    })
-  } catch (cause) {
-    throw new Error(
-      "Shared-prefix decision models need the optional peer dependency `@huggingface/tokenizers`. "
-      + "Install it, or pass an `encode` function returning token ids.",
-      { cause },
-    )
-  }
+  const Tokenizer = tokenizersModule?.Tokenizer
   if (!Tokenizer) {
     throw new Error(
       "`@huggingface/tokenizers` loaded without exporting `Tokenizer`. Pass an `encode` function instead.",
     )
   }
 
-  // tokenizer.json is the serialized vocabulary; the second ctor arg is the
-  // JS-side config (tokenizer_config.json). Both ship in the directory.
-  const config = await readText(location, "tokenizer_config.json", fetchImpl).catch(() => "{}")
   const tokenizer = new Tokenizer(JSON.parse(json), JSON.parse(config))
-  // No special tokens: `[cls]`/`[sep]` and the markers render explicitly.
   return async (text: string) => tokenizer.encode(text, { add_special_tokens: false }).ids
 }
 
-// ---------------------------------------------------------------------------
-// Prompt layout
-// ---------------------------------------------------------------------------
-
 interface Prefix {
   ids: number[]
-  /** Tokens the `query_length` budget had to drop. */
   dropped: number
 }
 
-/**
- * Render the shared prefix candidates are scored against:
- * `[cls] [Instruction: …] \n [State: …] [sep]`.
- *
- * Layout, marker text and budget split mirror the reference browser/Python
- * renderer: markers and the newline separator are fixed overhead, the
- * instruction takes a ceiling share of what remains, the state the floor
- * share, and either side absorbs what the other leaves unused.
- */
-async function renderPrefix(options: {
-  manifest: SharedPrefixManifestWithTokenIds
-  encode: (text: string) => Promise<number[]>
-  instruction: string
-  state: string
-  budget: number
-}): Promise<Prefix> {
-  const { manifest, encode, budget } = options
-  const cls = manifest.cls_token_id ?? manifest.cls_id ?? 0
-  const sep = manifest.sep_token_id ?? manifest.sep_id ?? 0
-  const [instructionMarker, stateMarker, newline, instructionIds, stateIds] = await Promise.all([
-    encode("Instruction: "),
-    encode("State: "),
-    encode("\n"),
-    encode(options.instruction),
-    encode(options.state),
-  ])
+interface PrefixMarkers {
+  cls: number
+  sep: number
+  instructionMarker: number[]
+  stateMarker: number[]
+  newline: number[]
+}
 
+function renderPrefixFromTokens(options: {
+  markers: PrefixMarkers
+  instructionIds: number[]
+  stateIds: number[]
+  budget: number
+}): Prefix {
+  const { markers, instructionIds, stateIds, budget } = options
   const bodyBudget = Math.max(
     0,
-    budget - 2 - instructionMarker.length - stateMarker.length - newline.length,
+    budget - 2 - markers.instructionMarker.length - markers.stateMarker.length - markers.newline.length,
   )
   let keptInstruction = Math.min(instructionIds.length, Math.ceil(bodyBudget / 2))
   let keptState = Math.min(stateIds.length, Math.floor(bodyBudget / 2))
@@ -283,47 +268,26 @@ async function renderPrefix(options: {
 
   return {
     ids: [
-      cls,
-      ...instructionMarker,
+      markers.cls,
+      ...markers.instructionMarker,
       ...instructionIds.slice(0, keptInstruction),
-      ...newline,
-      ...stateMarker,
+      ...markers.newline,
+      ...markers.stateMarker,
       ...stateIds.slice(0, keptState),
-      sep,
+      markers.sep,
     ],
     dropped,
   }
 }
 
-/** `Candidate: <id>: <description>` — the document form scored. */
-function candidateDocument(id: string, description: string) {
+function candidateDocument(id: string, description: string): string {
   return `Candidate: ${id}: ${description}`
 }
 
-// ---------------------------------------------------------------------------
-// Answer mapping
-// ---------------------------------------------------------------------------
-
-function softmax(values: number[]) {
-  if (values.length === 0) return values
-  // A non-finite logit (NaN/±Inf from a bad export) becomes 0, the neutral
-  // member of a softmax, so probabilities and scores stay finite.
-  const finite = values.map(value => (Number.isFinite(value) ? value : 0))
-  const max = Math.max(...finite)
-  const exps = finite.map(value => Math.exp(value - max))
-  const total = exps.reduce((sum, value) => sum + value, 0)
-  return exps.map(value => (total === 0 ? 1 / finite.length : value / total))
-}
-
-/** Reference-renderer default phrasings when a noul question authors no criteria. */
 const DEFAULT_NOUL_YES = "Yes, the condition in the question holds."
 const DEFAULT_NOUL_NO = "No, the condition in the question does not hold."
 
-/**
- * The affirmative/negative meanings of a `noul` question. The reference
- * renderer embeds these in the state and scores them as the two candidates.
- */
-function noulMeanings(question: DecisionNoulQuestion): { yes: string, no: string } {
+function noulMeanings(question: DecisionNoulQuestion): { yes: string; no: string } {
   const criteria = question.criteria ?? {}
   return {
     yes: criteria.true ?? criteria.yes ?? DEFAULT_NOUL_YES,
@@ -331,11 +295,10 @@ function noulMeanings(question: DecisionNoulQuestion): { yes: string, no: string
   }
 }
 
-/** Probability, confidence, legend and expected value for one question. */
 function buildAnswer(
   questionId: string,
   question: DecisionQuestion,
-  candidates: { id: string, document: string }[],
+  candidates: { id: string; document: string }[],
   logits: number[],
 ): DecisionAnswer {
   if (logits.length !== candidates.length) {
@@ -354,10 +317,7 @@ function buildAnswer(
         `Decision question "${questionId}" declares ${options.length} options but the model scored ${candidates.length} candidates.`,
       )
     }
-    let winner = 0
-    for (let index = 1; index < probabilities.length; index += 1) {
-      if (probabilities[index]! > probabilities[winner]!) winner = index
-    }
+    const winner = argmax(probabilities)
     return {
       type: "choice",
       choice: options[winner] ?? "",
@@ -374,7 +334,7 @@ function buildAnswer(
       )
     }
     const seen = new Set<string>()
-    levels.forEach((level) => {
+    for (const level of levels) {
       if (!Number.isFinite(Number(level))) {
         throw new Error(
           `Decision question "${questionId}" level "${level}" is not a finite number, so no expected value exists.`,
@@ -386,7 +346,7 @@ function buildAnswer(
         )
       }
       seen.add(level)
-    })
+    }
     const score = levels.reduce((sum, level, index) => sum + (probabilities[index] ?? 0) * Number(level), 0)
     return {
       type: "score",
@@ -401,50 +361,56 @@ function buildAnswer(
   return { type: "noul", noul: probability, probabilities: byId, confidence }
 }
 
-// ---------------------------------------------------------------------------
-// Adapter
-// ---------------------------------------------------------------------------
-
 /**
- * Runs a shared-prefix decision model: one shared prompt prefix per question, one short
- * document per candidate, all candidates in a single batched forward pass.
- *
- * Each question gets its own forward pass because the format shares one prefix, while
- * a decision request pairs every question with its own instructions.
+ * Runs a shared-prefix decision model: one shared prompt prefix per question,
+ * one short document per candidate, all candidates in a single batched forward pass.
  */
 export async function createDecisionSharedPrefixAdapter(
   options: DecisionSharedPrefixAdapterOptions,
 ): Promise<DecisionModelAdapter> {
   const location = resolveLocation(options.source, options.revision, options.subdir)
   const manifest = await loadManifest(location, options)
-  const encode = options.encode ?? await createDirectoryEncoder(location, options.fetch)
 
-  const ort = await loadOnnxRuntime()
-  const weights = await readBytes(location, modelFileName(location, manifest), options.fetch)
-  const session = await ort.InferenceSession.create(weights, {
-    // CPU is the safe default: CPU-only hosts are a first-class deployment
-    // target with no GPU backend to fall back to. `sessionOptions` spreads last
-    // so browser users can still opt into `executionProviders: ["webgpu"]`.
+  const [encode, ort, weights] = await Promise.all([
+    options.encode ? Promise.resolve(options.encode) : createDirectoryEncoder(location, options),
+    options.ort ? Promise.resolve(options.ort) : loadOnnxRuntime(),
+    resolveModelWeights(location, modelFileName(location, manifest), options),
+  ])
+
+  const cls = manifest.cls_token_id ?? manifest.cls_id ?? 0
+  const sepToken = manifest.sep_token_id ?? manifest.sep_id ?? 0
+  const pad = manifest.pad_token_id ?? manifest.pad_id ?? 0
+
+  const sessionOptions = {
     executionProviders: ["cpu"],
     ...options.sessionOptions,
-  })
-
-  const queryLength = options.maxTokens ?? manifest.query_length ?? DEFAULT_QUERY_LENGTH
-  const documentLength = manifest.document_length ?? DEFAULT_DOCUMENT_LENGTH
-  const pad = manifest.pad_token_id ?? manifest.pad_id ?? 0
-  let disposed = false
-
-  /** ORT cannot interrupt a run, so aborts are checked at both ends of it. */
-  function throwIfAborted(signal: AbortSignal | undefined) {
-    if (signal?.aborted) {
-      throw signal.reason instanceof Error
-        ? signal.reason
-        : new DOMException("The operation was aborted.", "AbortError")
-    }
   }
 
+  const [session, instructionMarker, stateMarker, newline] = await Promise.all([
+    weights.bytes
+      ? ort.InferenceSession.create(weights.bytes, sessionOptions)
+      : ort.InferenceSession.create(weights.path!, sessionOptions),
+    encode("Instruction: "),
+    encode("State: "),
+    encode("\n"),
+  ])
+
+  const markers: PrefixMarkers = { cls, sep: sepToken, instructionMarker, stateMarker, newline }
+  const queryLength = clampPositiveInt(
+    options.maxTokens ?? manifest.query_length ?? DEFAULT_QUERY_LENGTH,
+    DEFAULT_QUERY_LENGTH,
+  )
+  const documentLength = clampPositiveInt(
+    manifest.document_length ?? DEFAULT_DOCUMENT_LENGTH,
+    DEFAULT_DOCUMENT_LENGTH,
+  )
+  let disposed = false
+
   return {
-    async decide(request: DecisionRequest, decideOptions?: DecisionDecideOptions): Promise<DecisionResult> {
+    async decide<const TQuestions extends DecisionQuestionMap>(
+      request: DecisionRequest<TQuestions>,
+      decideOptions?: DecisionDecideOptions,
+    ): Promise<DecisionResult<TQuestions>> {
       throwIfAborted(decideOptions?.signal)
       assertDecisionState(request.state)
       assertDecisionQuestions(request.questions)
@@ -452,9 +418,17 @@ export async function createDecisionSharedPrefixAdapter(
       const rawState = request.state
       const answers: DecisionAnswers = {}
       let dropped = 0
-      // Reported as the longest rendered prefix, the closest thing to a token
-      // count for the state the model actually saw.
       let stateTokens = 0
+      const encodedTextCache = new Map<string, number[]>()
+      let plainStateJson: string | undefined
+
+      const encodeMemo = async (text: string): Promise<number[]> => {
+        const hit = encodedTextCache.get(text)
+        if (hit) return hit
+        const encoded = await encode(text)
+        encodedTextCache.set(text, encoded)
+        return encoded
+      }
 
       for (const [questionId, question] of Object.entries(request.questions)) {
         throwIfAborted(decideOptions?.signal)
@@ -466,37 +440,34 @@ export async function createDecisionSharedPrefixAdapter(
           )
         }
 
-        // The reference renderer encodes state per question: a noul question
-        // embeds its yes/no meanings next to the original state, and state
-        // always travels as a JSON document.
-        const state =
-          question.type === "noul"
-            ? JSON.stringify({ noul: noulMeanings(question), state: rawState })
-            : JSON.stringify(rawState)
+        const state = question.type === "noul"
+          ? JSON.stringify({ noul: noulMeanings(question), state: rawState })
+          : (plainStateJson ??= JSON.stringify(rawState))
 
-        const prefix = await renderPrefix({
-          manifest,
-          encode,
-          instruction: question.instructions,
-          state,
+        const [instructionIds, stateIds] = await Promise.all([
+          encode(question.instructions),
+          encodeMemo(state),
+        ])
+
+        const prefix = renderPrefixFromTokens({
+          markers,
+          instructionIds,
+          stateIds,
           budget: queryLength,
         })
         dropped += prefix.dropped
         stateTokens = Math.max(stateTokens, prefix.ids.length)
 
         const candidates = buildCandidates(question)
-        // Candidate documents end with the sep token and fit the manifest's
-        // document budget including it.
+        const docLimit = Math.max(0, documentLength - 1)
         const documents = await Promise.all(
           candidates.map(async candidate => [
-            ...(await encode(candidate.document)).slice(0, documentLength - 1),
-            manifest.sep_token_id ?? 0,
+            ...(await encodeMemo(candidate.document)).slice(0, docLimit),
+            sepToken,
           ]),
         )
         const logits = await scoreDocuments(ort, session, prefix.ids, documents, pad)
 
-        // Every candidate of a question is read from that question's task
-        // column — the reference renderer reads one column per task.
         answers[questionId] = buildAnswer(
           questionId,
           question,
@@ -511,27 +482,24 @@ export async function createDecisionSharedPrefixAdapter(
         stateTokens,
         ...(dropped > 0 ? { truncated: true } : {}),
       }
-      return { answers, usage }
+      return { answers: answers as DecisionAnswersFor<TQuestions>, usage }
     },
 
-    // ORT only frees the session when told to; releasing twice throws, hence
-    // the latch. Runtimes exposing no release method keep it alive until GC.
     async dispose() {
       if (disposed) return
       disposed = true
-      const releasable = session as OrtSession & {
-        release?: () => Promise<void> | void
-        close?: () => Promise<void> | void
-        dispose?: () => Promise<void> | void
-      }
-      await (releasable.release ?? releasable.close ?? releasable.dispose)?.call(session)
+      await releaseOrtSession(session)
     },
   }
 }
 
-/** Reject a manifest without the task table, which decides every logit column. */
+function clampPositiveInt(value: number, fallback: number): number {
+  if (!Number.isFinite(value) || value < 1) return fallback
+  return Math.min(MAX_MANIFEST_TOKENS, Math.floor(value))
+}
+
 async function loadManifest(location: ModelLocation, options: DecisionSharedPrefixAdapterOptions) {
-  const raw = await readText(location, "manifest.json", options.fetch).catch((cause: Error) => {
+  const raw = await readText(location, "manifest.json", options).catch((cause: Error) => {
     const where = location.baseUrl ?? location.dir ?? options.source
     throw new Error(
       `Shared-prefix decision model: no manifest.json under "${where}" (${cause.message}). `
@@ -541,18 +509,19 @@ async function loadManifest(location: ModelLocation, options: DecisionSharedPref
     )
   })
   const parsed = JSON.parse(raw) as SharedPrefixManifestWithTokenIds
-  if (!Array.isArray(parsed.tasks) || parsed.tasks.length === 0) {
+  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.tasks) || parsed.tasks.length === 0) {
     throw new Error(
       "Shared-prefix decision model: manifest.json declares no `tasks`, so no logit column can be resolved.",
+    )
+  }
+  if (parsed.tasks.some(task => typeof task !== "string" || !task.trim())) {
+    throw new Error(
+      "Shared-prefix decision model: manifest.json contains an invalid entry in `tasks`.",
     )
   }
   return parsed
 }
 
-/**
- * One candidate document per answer space member, all scored on the
- * question's task column — the layout the reference renderer uses.
- */
 function buildCandidates(question: DecisionQuestion) {
   if (question.type === "choice") {
     return Object.entries(question.criteria).map(([id, description]) => ({
@@ -566,8 +535,6 @@ function buildCandidates(question: DecisionQuestion) {
       document: candidateDocument(String(index), level),
     }))
   }
-  // Canonical true/false ids: the reference renderer normalizes yes/no
-  // criteria to them, and the id appears in the scored document text.
   const meanings = noulMeanings(question)
   return [
     { id: "true", document: candidateDocument("true", meanings.yes) },
@@ -575,11 +542,6 @@ function buildCandidates(question: DecisionQuestion) {
   ]
 }
 
-/**
- * One forward pass over the candidates, batched so the flattened
- * `[prefix + document]` cell count stays bounded. The batch size is a heuristic
- * on the first row's width; every candidate is padded to the widest row.
- */
 async function scoreDocuments(
   ort: OrtLike,
   session: OrtSession,
@@ -592,30 +554,30 @@ async function scoreDocuments(
   const batchSize = Math.max(1, Math.floor(MAX_BATCH_CELLS / Math.max(1, perRow)))
   const rows: number[][] = []
 
+  const prefix = BigInt64Array.from(prefixIds, id => BigInt(id))
+  const prefixMask = new Uint8Array(prefixIds.length).fill(1)
+  const prefixTensor = new ort.Tensor("int64", prefix, [1, prefixIds.length])
+  const prefixMaskTensor = new ort.Tensor("bool", prefixMask, [1, prefixIds.length])
+
   for (let start = 0; start < documents.length; start += batchSize) {
     const chunk = documents.slice(start, start + batchSize)
-    // `int64` feeds must be bigint-backed; `int32` ids would silently truncate
-    // on any vocabulary above 32767.
-    const prefix = BigInt64Array.from(prefixIds, id => BigInt(id))
-    const prefixMask = new Uint8Array(prefixIds.length).fill(1)
     const docIds = new BigInt64Array(chunk.length * width)
     const docMask = new Uint8Array(chunk.length * width)
     const owners = new BigInt64Array(chunk.length)
 
-    chunk.forEach((document, row) => {
+    for (let row = 0; row < chunk.length; row += 1) {
+      const document = chunk[row]!
       const offset = row * width
       for (let i = 0; i < document.length; i += 1) docIds[offset + i] = BigInt(document[i]!)
       docMask.fill(1, offset, offset + document.length)
       for (let i = document.length; i < width; i += 1) docIds[offset + i] = BigInt(pad)
-    })
+    }
 
     const outputs = await session.run({
-      prefix_ids: new ort.Tensor("int64", prefix, [1, prefixIds.length]),
-      prefix_mask: new ort.Tensor("bool", prefixMask, [1, prefixIds.length]),
+      prefix_ids: prefixTensor,
+      prefix_mask: prefixMaskTensor,
       doc_ids: new ort.Tensor("int64", docIds, [chunk.length, width]),
       doc_mask: new ort.Tensor("bool", docMask, [chunk.length, width]),
-      // Every candidate in the batch shares one prefix and one owner, which is
-      // what makes their logits comparable to each other.
       owners: new ort.Tensor("int64", owners, [chunk.length]),
     })
 
@@ -625,31 +587,12 @@ async function scoreDocuments(
     const tasks = dims.length >= 2 ? Number(dims[1]) : 1
     const count = dims.length >= 2 ? Number(dims[0]) : documents.length
     for (let row = 0; row < count; row += 1) {
-      const values: number[] = []
-      for (let task = 0; task < tasks; task += 1) values.push(Number(tensor.data[row * tasks + task] ?? 0))
+      const values = Array.from<number>({ length: tasks })
+      const base = row * tasks
+      for (let task = 0; task < tasks; task += 1) values[task] = Number(tensor.data[base + task] ?? 0)
       rows.push(values)
     }
   }
 
   return rows
 }
-
-/** `onnxruntime-web` in the browser, `onnxruntime-node` elsewhere. */
-async function loadOnnxRuntime(): Promise<OrtLike> {
-  const runtime = globalThis as { document?: unknown; window?: unknown }
-  const isBrowser = typeof runtime.document !== "undefined" && typeof runtime.window !== "undefined"
-  // Runtime-selected specifier over optional peers: a static import would
-  // resolve at build time and force one runtime into the browser bundle.
-  const specifier = isBrowser ? "onnxruntime-web" : "onnxruntime-node"
-  try {
-    return (await import(/* @vite-ignore */ specifier)) as OrtLike
-  } catch (cause) {
-    throw new Error(
-      `Decision models need ONNX Runtime. Install the optional peer dependency \`${specifier}\` to run them locally.`,
-      { cause },
-    )
-  }
-}
-
-// End of module. Vendor-specific entry points were never published, so no
-// compatibility aliases are kept.

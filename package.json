@@ -5,6 +5,7 @@
   "license": "MIT",
   "repository": "https://github.com/Aft1n/elysia-local-model",
   "type": "module",
+  "sideEffects": false,
   "main": "./dist/index.js",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -12,6 +13,46 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./config": {
+      "types": "./dist/config.d.ts",
+      "import": "./dist/config.js"
+    },
+    "./transformers": {
+      "types": "./dist/local-model.d.ts",
+      "import": "./dist/local-model.js"
+    },
+    "./decision": {
+      "types": "./dist/decision-model.d.ts",
+      "import": "./dist/decision-model.js"
+    },
+    "./decision/onnx": {
+      "types": "./dist/decision/decision-onnx.d.ts",
+      "import": "./dist/decision/decision-onnx.js"
+    },
+    "./decision/shared-prefix": {
+      "types": "./dist/decision/decision-shared-prefix.d.ts",
+      "import": "./dist/decision/decision-shared-prefix.js"
+    },
+    "./decision/validate": {
+      "types": "./dist/decision/decision-validate.d.ts",
+      "import": "./dist/decision/decision-validate.js"
+    },
+    "./engines/gguf": {
+      "types": "./dist/engines/gguf.d.ts",
+      "import": "./dist/engines/gguf.js"
+    },
+    "./limits": {
+      "types": "./dist/server-limiter.d.ts",
+      "import": "./dist/server-limiter.js"
+    },
+    "./schemas": {
+      "types": "./dist/schemas.d.ts",
+      "import": "./dist/schemas.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "import": "./dist/worker.js"
     }
   },
   "files": [
@@ -19,7 +60,7 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json --emitDeclarationOnly --outDir dist && bun build ./src/index.ts --outdir dist --target node --packages external",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json --emitDeclarationOnly --outDir dist && bun build --root src --outdir dist --target node --packages external --minify-syntax --minify-whitespace ./src/index.ts ./src/config.ts ./src/local-model.ts ./src/decision-model.ts ./src/decision/decision-onnx.ts ./src/decision/decision-shared-prefix.ts ./src/decision/decision-validate.ts ./src/engines/gguf.ts ./src/server-limiter.ts ./src/schemas.ts ./src/worker.ts",
     "lint": "oxlint .",
     "test": "bun test",
     "test:types": "tsc --noEmit",
@@ -35,10 +76,14 @@
   },
   "peerDependencies": {
     "@huggingface/tokenizers": ">=0.2.0",
-    "elysia": ">=2.0.0-beta.0"
+    "elysia": ">=2.0.0-beta.0",
+    "node-llama-cpp": ">=3.0.0"
   },
   "peerDependenciesMeta": {
     "@huggingface/tokenizers": {
+      "optional": true
+    },
+    "node-llama-cpp": {
       "optional": true
     }
   },

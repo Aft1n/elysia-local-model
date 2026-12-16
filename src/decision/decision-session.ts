@@ -1,26 +1,36 @@
 import type { DecisionModelAdapter } from "../types"
 
-/**
- * One cache shared by the composable (`useDecisionModel`) and the server loader
- * (`getDecisionModel`) so a session opened in the app is reused — and
- * released — by the server side instead of loading a second ONNX session for
- * the same model.
- */
-const sessionCache = new Map<string, Promise<DecisionModelAdapter>>()
-/** Live holder count per session promise, so shared adapters dispose on last release. */
-const sessionRefs = new Map<Promise<DecisionModelAdapter>, number>()
+interface DecisionSessionStore {
+  sessionCache: Map<string, Promise<DecisionModelAdapter>>
+  sessionRefs: Map<Promise<DecisionModelAdapter>, number>
+  factoryIds: WeakMap<object, number>
+  nextFactoryId: number
+}
 
-/**
- * Override adapters are keyed by factory identity so two callers passing
- * different factories for the same name + source do not share a session.
- */
-const factoryIds = new WeakMap<object, number>()
-let nextFactoryId = 1
+const decisionSessionSymbol = Symbol.for("elysia-local-model:decision-sessions")
+
+function getSessionStore(): DecisionSessionStore {
+  const host = globalThis as Record<PropertyKey, unknown>
+  if (!host[decisionSessionSymbol]) {
+    host[decisionSessionSymbol] = {
+      sessionCache: new Map<string, Promise<DecisionModelAdapter>>(),
+      sessionRefs: new Map<Promise<DecisionModelAdapter>, number>(),
+      factoryIds: new WeakMap<object, number>(),
+      nextFactoryId: 1,
+    }
+  }
+  return host[decisionSessionSymbol] as DecisionSessionStore
+}
+
+const sessionStore = getSessionStore()
+const sessionCache = sessionStore.sessionCache
+const sessionRefs = sessionStore.sessionRefs
+const factoryIds = sessionStore.factoryIds
 
 function factoryIdentity(factory: object): number {
   let id = factoryIds.get(factory)
   if (id === undefined) {
-    id = nextFactoryId++
+    id = sessionStore.nextFactoryId++
     factoryIds.set(factory, id)
   }
   return id
